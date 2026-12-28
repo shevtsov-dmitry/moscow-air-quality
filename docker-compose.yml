@@ -1,11 +1,73 @@
-version: '3.9'
-
 services:
-  db:
-    image: postgres:16
-    profiles:
-      - standalone-db
+  traefik:
+    image: traefik:${TRAEFIK_VERSION:-v3}
+    command:
+      - --api.dashboard=${TRAEFIK_DASHBOARD:-false}
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=${PROXY_NETWORK:-moscow-air-quality-proxy}
+      - --entrypoints.web.address=:80
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - proxy
     restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./web
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${PROXY_NETWORK:-moscow-air-quality-proxy}
+      - traefik.http.routers.moscow-air-quality-frontend.rule=PathPrefix(`/`)
+      - traefik.http.routers.moscow-air-quality-frontend.entrypoints=web
+      - traefik.http.routers.moscow-air-quality-frontend.priority=100
+      - traefik.http.services.moscow-air-quality-frontend.loadbalancer.server.port=80
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./server
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://database:5432/${DB_NAME}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASS}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      SERVER_PORT: 8080
+    networks:
+      - proxy
+      - db-network
+    depends_on:
+      database:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${PROXY_NETWORK:-moscow-air-quality-proxy}
+      - traefik.http.routers.moscow-air-quality-backend.rule=PathPrefix(`/api`)
+      - traefik.http.routers.moscow-air-quality-backend.entrypoints=web
+      - traefik.http.routers.moscow-air-quality-backend.priority=200
+      - traefik.http.routers.moscow-air-quality-backend.middlewares=moscow-air-quality-backend-strip-api
+      - traefik.http.middlewares.moscow-air-quality-backend-strip-api.stripprefix.prefixes=/api
+      - traefik.http.routers.moscow-air-quality-admin.rule=Path(`/api/datasets/admin`)
+      - traefik.http.routers.moscow-air-quality-admin.entrypoints=web
+      - traefik.http.routers.moscow-air-quality-admin.priority=210
+      - traefik.http.routers.moscow-air-quality-admin.middlewares=moscow-air-quality-admin-path-rewrite
+      - traefik.http.middlewares.moscow-air-quality-admin-path-rewrite.replacepath.path=/admin
+      - traefik.http.services.moscow-air-quality-backend.loadbalancer.server.port=8080
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8080'"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+    restart: unless-stopped
+
+  database:
+    image: postgres:${POSTGRES_VERSION:-16}
     environment:
       POSTGRES_DB: ${DB_NAME}
       POSTGRES_USER: ${DB_USER}
@@ -14,28 +76,22 @@ services:
       LC_ALL: C.UTF-8
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./data/database:/docker-entrypoint-initdb.d
-    ports:
-      - '0:5432'
-
-  server:
-    build: ./server
-    environment:
-      DB_HOST: db
-      DB_PORT: 5432
-      DB_NAME: ${DB_NAME}
-      DB_USER: ${DB_USER}
-      DB_PASS: ${DB_PASS}
-      APP_PORT: 8080
-    ports:
-      - '0:8080'
+    networks:
+      - db-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
-  web:
-    build: ./web
-    ports:
-      - '0:80'
-    restart: unless-stopped
+networks:
+  proxy:
+    name: ${PROXY_NETWORK:-moscow-air-quality-proxy}
+    driver: bridge
+  db-network:
+    internal: true
 
 volumes:
   postgres_data:
